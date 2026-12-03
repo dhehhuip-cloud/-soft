@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>고리 실험실</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;font-family:system-ui,sans-serif;color:#edf3fb;background:#10161e}
+body{margin:0}
+main{max-width:1060px;margin:auto;padding:clamp(12px,3vw,30px)}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 12px}
+h1{font-size:clamp(1.35rem,4vw,2rem);margin:0}
+output{color:#8aeee0;font-variant-numeric:tabular-nums}
+.stage{position:relative;overflow:hidden;border:1px solid #364452;border-radius:20px}
+canvas{display:block;width:100%;height:clamp(330px,61svh,690px);touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#status{position:absolute;left:14px;bottom:12px;pointer-events:none;background:#10161edb;padding:6px 10px;border-radius:8px;font-size:.85rem;margin:0}
+.panel{margin-top:10px;background:#19222d;padding:12px;border-radius:16px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row+.row, details{margin-top:9px}
+label{display:flex;align-items:center;gap:8px;flex:1;min-width:160px}
+input[type=range]{flex:1;min-width:85px;accent-color:#8aeee0}
+button{font:inherit;cursor:pointer;color:inherit;background:#253342;border:1px solid #405064;border-radius:9px;min-height:42px;padding:7px 12px}
+button[aria-pressed=true]{border-color:#8aeee0;color:#8aeee0}
+button.primary{background:#8aeee0;border-color:#8aeee0;color:#082520;font-weight:750;min-width:110px}
+button:focus-visible,summary:focus-visible{outline:2px solid #8aeee0;outline-offset:2px}
+summary{cursor:pointer;padding:5px 0}
+</style>
+</head>
+<body>
+<main>
+<header><h1>고리 실험실</h1><output id="softValue">SOFT 75%</output></header>
+<div class="stage"><canvas id="view" aria-label="드래그로 카메라를 회전하는 3D 고리 실험"></canvas><p id="status" role="status">투하 버튼으로 시작</p></div>
+<div class="panel">
+  <div class="row">
+    <label>말랑함 <input id="soft" type="range" min="0" max="100" value="75"></label>
+    <div class="row" id="presets" aria-label="말랑함 프리셋"></div>
+  </div>
+  <div class="row">
+    <button class="primary" id="drop">고리 투하</button>
+    <button id="pause" aria-pressed="false">일시정지</button>
+    <button id="slow" aria-pressed="false">슬로모션</button>
+    <button id="clear">초기화</button>
+  </div>
+  <details><summary>실험 설정</summary>
+    <div class="row">
+      <label>중력 <input id="gravity" type="range" min="1" max="20" step=".1" value="9.8"><output id="gravityValue">9.8</output></label>
+      <label>고리 수 <input id="count" type="range" min="1" max="6" value="5"><output id="countValue">5</output></label>
+      <button id="camera">시점 초기화</button>
+    </div>
+  </details>
+</div>
+</main>
+<script>
+"use strict";
+
+const byId = id => document.getElementById(id);
+const canvas = byId("view");
+const ctx = canvas.getContext("2d");
+const TAU = 2 * Math.PI;
+const DT = 1 / 120;
+const N = 32;
+const SIDES = 10;
+const RADIUS = .82;
+const TUBE = .128;
+const ITERATIONS = 8;
+const rings = [];
+const colors = [[82,202,220],[249,175,100],[160,146,249],[113,226,176],[245,129,165],[168,204,245]];
+const profile = [
+  [1.23,0],[1.24,.08],[1.16,.35],[1.01,.75],[.98,.80],
+  [.88,.81],[.93,.89],[.94,1.15],[.87,1.51],[.80,1.61],
+  [.72,1.63],[.76,1.75],[.77,1.96],[.74,2.14],
+  [.66,2.34],[.53,2.51],[.35,2.63],[.17,2.70],[0,2.72]
+];
+
+let clock = 0;
+let paused = false;
+let slow = false;
+let azimuth = .59;
+let elevation = .29;
+let zoom = 1;
+let pending = 0;
+let trialSoftness = .75;
+let nextDrop = 0;
+let settledSteps = 0;
+let running = false;
+
+const point = (x,y,z) => ({x,y,z});
+function subtract(a,b){ return point(a.x-b.x,a.y-b.y,a.z-b.z); }
+function cross(a,b){ return point(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x); }
+function normal(p){
+  const len = Math.hypot(p.x,p.y,p.z) || 1;
+  return point(p.x/len,p.y/len,p.z/len);
+}
+const cameraDefault = () => { azimuth=.59; elevation=.29; zoom=1; };
+
+function addRing(index){
+  const softness = trialSoftness;
+  const nodes = Array.from({length:N},(_,i)=>{
+    const a = i*TAU/N;
+    const x = Math.cos(a)*RADIUS+.024*Math.sin(index*2.4);
+    const y = 4.76+.043*Math.sin(a+index);
+    const z = Math.sin(a)*RADIUS;
+    return {x,y,z,px:x,py:y,pz:z,contact:false};
+  });
+  const links = [];
+  for(let i=0;i<N;i++){
+    for(const span of [1,2,4,8]){
+      const length = 2*RADIUS*Math.sin(Math.PI*span/N);
+      links.push({a:nodes[i],b:nodes[(i+span)%N],length,span,lambda:0});
+    }
+  }
+  rings.push({nodes,links,softness,color:colors[index%colors.length]});
+}
+
+function constrainLink(link,softness){
+  const {a,b,length,span} = link;
+  const x=b.x-a.x, y=b.y-a.y, z=b.z-a.z;
+  const d=Math.sqrt(x*x+y*y+z*z);
+  if(d<1e-8) return;
+  const amount = softness**2;
+  const compliance = span===1 ? amount*.019 : amount*(span===2?.04:.16);
+  const alpha = compliance/(DT*DT);
+  const delta = -(d-length+alpha*link.lambda)/(2+alpha);
+  link.lambda += delta;
+  const limit = length*(1.004+.78*amount);
+  const maxStretchCorrection = span===1 ? Math.max(0,d-limit)*.5 : 0;
+  const m=(delta-maxStretchCorrection)/d;
+  a.x-=x*m; a.y-=y*m; a.z-=z*m;
+  b.x+=x*m; b.y+=y*m; b.z+=z*m;
+}
+
+function contactPedestal(p){
+  if(p.y>2.72+TUBE || p.x*p.x+p.z*p.z>1.42**2) return;
+  const r=Math.hypot(p.x,p.z);
+  let closest=Infinity, nearestR=0, nearestY=0, boundary=0, nr=0, ny=0;
+  for(let i=1;i<profile.length;i++){
+    const [r1,y1]=profile[i-1], [r2,y2]=profile[i];
+    const dr=r2-r1, dy=y2-y1;
+    if(p.y>=y1 && p.y<=y2) boundary=r1+dr*(p.y-y1)/dy;
+    const t=Math.max(0,Math.min(1,((r-r1)*dr+(p.y-y1)*dy)/(dr*dr+dy*dy)));
+    const rr=r1+t*dr, yy=y1+t*dy;
+    const d=(r-rr)**2+(p.y-yy)**2;
+    if(d<closest){
+      closest=d; nearestR=rr; nearestY=yy; nr=dy; ny=-dr;
+    }
+  }
+  const inside=p.y>=0 && p.y<2.72 && r<boundary;
+  if(!inside && closest>=TUBE*TUBE) return;
+  const d=Math.sqrt(closest);
+  const flip=inside?-1:1;
+  const n=d>1e-7 ? point(flip*(r-nearestR)/d,flip*(p.y-nearestY)/d,0) : normal(point(nr,ny,0));
+  const penetration=TUBE-flip*d;
+  const radial=penetration*n.x;
+  p.x+=r>1e-7 ? radial*p.x/r : radial;
+  if(r>1e-7) p.z+=radial*p.z/r;
+  p.y+=penetration*n.y;
+  p.contact=true;
+}
+
+function contactRings(a,b){
+  const diameter=TUBE*2;
+  for(const p of a.nodes) for(const q of b.nodes){
+    const y=p.y-q.y;
+    if(Math.abs(y)>=diameter) continue;
+    const x=p.x-q.x, z=p.z-q.z;
+    const d2=x*x+y*y+z*z;
+    if(d2>=diameter*diameter || d2<1e-10) continue;
+    const d=Math.sqrt(d2);
+    const s=(diameter-d)*.5/d;
+    p.x+=x*s; p.y+=y*s; p.z+=z*s;
+    q.x-=x*s; q.y-=y*s; q.z-=z*s;
+    p.contact=q.contact=true;
+  }
+}
+
+function step(){
+  clock+=DT;
+  if(pending && clock>=nextDrop){
+    addRing(rings.length);
+    pending--;
+    nextDrop+=.43;
+  }
+  const gravity=Number(byId("gravity").value);
+  let motion=0;
+  for(const {nodes,links,softness} of rings){
+    const damping=.998-softness*.005;
+    for(const p of nodes){
+      const x=p.x,y=p.y,z=p.z;
+      p.x+=(p.x-p.px)*damping;
+      p.y+=(p.y-p.py)*damping-gravity*DT*DT;
+      p.z+=(p.z-p.pz)*damping;
+      p.px=x; p.py=y; p.pz=z;
+      p.contact=false;
+    }
+    for(const link of links) link.lambda=0;
+  }
+  for(let iteration=0;iteration<ITERATIONS;iteration++){
+    for(const {links,softness} of rings) for(const link of links) constrainLink(link,softness);
+    for(let i=1;i<rings.length;i++) for(let j=0;j<i;j++) contactRings(rings[j],rings[i]);
+    for(const {nodes} of rings) for(const p of nodes){
+      contactPedestal(p);
+      if(p.y<TUBE){ p.y=TUBE; p.contact=true; }
+    }
+  }
+  for(const {nodes,softness} of rings) for(const p of nodes){
+    const dx=p.x-p.px, dy=p.y-p.py, dz=p.z-p.pz;
+    motion=Math.max(motion,dx*dx+dy*dy+dz*dz);
+    if(p.contact){
+      const drag=.20+softness*.29;
+      p.px+=dx*drag; p.py+=dy*drag; p.pz+=dz*drag;
+    }
+  }
+  settledSteps=!pending && motion<.000003 ? settledSteps+1 : 0;
+  if(settledSteps>144){
+    running=false;
+    byId("status").textContent="투하 완료";
+  }
+}
+
+const light=normal(point(-.55,.84,.50));
+const floor=Array.from({length:4},(_,i)=>point(2.25*Math.cos(Math.PI/4+i*Math.PI/2),-.01,2.25*Math.sin(Math.PI/4+i*Math.PI/2)));
+const platform=floor.map(p=>point(p.x,-.48,p.z));
+const lathe=profile.map(([r,y])=>Array.from({length:64},(_,i)=>point(r*Math.cos(i*TAU/64),y,r*Math.sin(i*TAU/64))));
+function colorOf(base,shade){
+  return "rgb("+base.map(v=>Math.min(255,Math.round(v*shade))).join(",")+")";
+}
+function draw(){
+  const width=canvas.clientWidth,height=canvas.clientHeight;
+  const dpr=Math.min(devicePixelRatio||1,2);
+  const w=Math.round(width*dpr),h=Math.round(height*dpr);
+  if(canvas.width!==w || canvas.height!==h){canvas.width=w;canvas.height=h;}
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  const bg=ctx.createRadialGradient(width*.48,height*.44,0,width*.48,height*.44,Math.max(width,height)*.65);
+  bg.addColorStop(0,"#465b62"); bg.addColorStop(1,"#111922");
+  ctx.fillStyle=bg; ctx.fillRect(0,0,width,height);
+  const s=Math.sin(azimuth), c=Math.cos(azimuth), e=Math.sin(elevation), f=Math.cos(elevation);
+  const scale=Math.min(width/4.7,height/5.9)*zoom;
+  const faces=[];
+  function project(p){
+    const toward=p.x*s+p.z*c;
+    return {
+      x:width*.5+(p.x*c-p.z*s)*scale,
+      y:height*.52-((p.y-2.20)*f-toward*e)*scale,
+      d:toward*f+(p.y-2.20)*e
+    };
+  }
+  function face(vertices,n,base,metal=false){
+    const facing=n.x*s*f+n.y*e+n.z*c*f;
+    if(facing<-.04) return;
+    const coords=vertices.map(project);
+    const diffuse=Math.max(0,n.x*light.x+n.y*light.y+n.z*light.z);
+    const shine=metal ? .85*Math.pow(Math.max(0,n.y*.64+facing*.49),8)+.25*Math.pow(1-Math.min(1,Math.max(0,facing)),3) : 0;
+    faces.push({coords,depth:coords.reduce((sum,p)=>sum+p.d,0)/coords.length,color:colorOf(base,.45+.60*diffuse+shine)});
+  }
+  face(floor,point(0,1,0),[123,138,143]);
+  for(let i=0;i<4;i++){
+    const j=(i+1)%4;
+    face([floor[i],floor[j],platform[j],platform[i]],normal(point(floor[i].x+floor[j].x,0,floor[i].z+floor[j].z)),[94,112,122]);
+  }
+  for(let i=1;i<lathe.length;i++){
+    const [r1,y1]=profile[i-1], [r2,y2]=profile[i];
+    for(let j=0;j<64;j++){
+      const k=(j+1)%64, a=(j+.5)*TAU/64;
+      const n=normal(point((y2-y1)*Math.cos(a),r1-r2,(y2-y1)*Math.sin(a)));
+      face([lathe[i-1][j],lathe[i-1][k],lathe[i][k],lathe[i][j]],n,[177,185,180]);
+    }
+  }
+  for(const {nodes,color} of rings){
+    const mesh=nodes.map((p,i)=>{
+      const tangent=normal(subtract(nodes[(i+1)%N],nodes[(i+N-1)%N]));
+      const radial=normal(cross(tangent,point(0,1,0)));
+      const up=normal(cross(radial,tangent));
+      return Array.from({length:SIDES},(_,j)=>{
+        const a=j*TAU/SIDES, c=Math.cos(a), s=Math.sin(a);
+        const n=point(radial.x*c+up.x*s,radial.y*c+up.y*s,radial.z*c+up.z*s);
+        return {v:point(p.x+n.x*TUBE,p.y+n.y*TUBE,p.z+n.z*TUBE),n};
+      });
+    });
+    for(let i=0;i<N;i++) for(let j=0;j<SIDES;j++){
+      const next=(i+1)%N,k=(j+1)%SIDES;
+      const a=mesh[i][j],b=mesh[i][k],d=mesh[next][j],g=mesh[next][k];
+      const n=normal(point(a.n.x+b.n.x+d.n.x+g.n.x,a.n.y+b.n.y+d.n.y+g.n.y,a.n.z+b.n.z+d.n.z+g.n.z));
+      face([a.v,b.v,g.v,d.v],n,color,true);
+    }
+  }
+  faces.sort((a,b)=>a.depth-b.depth);
+  for(const {coords,color} of faces){
+    ctx.beginPath();ctx.moveTo(coords[0].x,coords[0].y);
+    for(let i=1;i<coords.length;i++) ctx.lineTo(coords[i].x,coords[i].y);
+    ctx.closePath();ctx.fillStyle=color;ctx.fill();
+    ctx.strokeStyle=color;ctx.lineWidth=.65;ctx.stroke();
+  }
+}
+
+function togglePause(value){
+  paused=value;
+  byId("pause").setAttribute("aria-pressed",String(value));
+  byId("pause").textContent=value?"계속하기":"일시정지";
+  if(rings.length || pending) byId("status").textContent=value?"일시정지":running?"투하 중":"투하 완료";
+}
+function resetExperiment(){
+  rings.length=0; clock=0; pending=0; settledSteps=0; running=false;
+  togglePause(false);
+  byId("status").textContent="투하 버튼으로 시작";
+  invalidate=true;
+}
+function updateSoft(){
+  const value=Number(byId("soft").value);
+  byId("softValue").textContent="SOFT "+value+"%";
+  for(const button of byId("presets").children){
+    button.setAttribute("aria-pressed",String(Number(button.dataset.soft)===value));
+  }
+}
+for(const value of [0,25,50,75,100]){
+  const button=document.createElement("button");
+  button.textContent=value+"%";
+  button.dataset.soft=value;
+  button.onclick=()=>{byId("soft").value=value;updateSoft();};
+  byId("presets").append(button);
+}
+byId("soft").oninput=updateSoft;
+updateSoft();
+byId("gravity").oninput=()=>{
+  byId("gravityValue").textContent=Number(byId("gravity").value).toFixed(1)+" m/s²";
+  if(rings.length || pending){running=true;settledSteps=0;}
+};
+byId("gravity").oninput();
+byId("count").oninput=()=>{byId("countValue").textContent=byId("count").value;};
+byId("drop").onclick=()=>{
+  resetExperiment();
+  pending=Number(byId("count").value);
+  trialSoftness=Number(byId("soft").value)/100;
+  nextDrop=0;
+  running=true;
+  byId("status").textContent="투하 중";
+};
+byId("pause").onclick=()=>togglePause(!paused);
+byId("slow").onclick=()=>{
+  slow=!slow;
+  byId("slow").setAttribute("aria-pressed",String(slow));
+};
+byId("clear").onclick=resetExperiment;
+byId("camera").onclick=()=>{cameraDefault();invalidate=true;};
+let drag=null;
+canvas.onpointerdown=event=>{
+  if(drag || event.button!==0) return;
+  drag={id:event.pointerId,x:event.clientX,y:event.clientY};
+  canvas.setPointerCapture(event.pointerId);
+};
+canvas.onpointermove=event=>{
+  if(!drag || event.pointerId!==drag.id) return;
+  azimuth+=(drag.x-event.clientX)*.009;
+  elevation=Math.max(.08,Math.min(1.13,elevation+(event.clientY-drag.y)*.007));
+  drag.x=event.clientX;drag.y=event.clientY;
+  invalidate=true;
+};
+canvas.onlostpointercapture=()=>{drag=null;};
+canvas.addEventListener("wheel",event=>{
+  event.preventDefault();
+  zoom=Math.max(.62,Math.min(1.55,zoom*Math.exp(-event.deltaY*.001)));
+  invalidate=true;
+},{passive:false});
+
+let invalidate=true, last=0, accumulator=0;
+new ResizeObserver(()=>{invalidate=true;}).observe(canvas);
+function frame(time){
+  const elapsed=Math.min(.045,(time-last)/1000);
+  last=time;
+  if(!paused && running){
+    accumulator+=elapsed*(slow?.30:1);
+    while(accumulator>=DT && running){ step(); accumulator-=DT; invalidate=true; }
+  }else{
+    accumulator=0;
+  }
+  if(invalidate){ draw(); invalidate=false; }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
